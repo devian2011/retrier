@@ -284,6 +284,7 @@ func (m *Manager) getRetriableTasks() {
 
 				m.mtx.RLock()
 				worker, wExists := m.workers[task.Worker]
+				// Retrieve circuit breaker for this worker (optional).
 				cb, cbExists := m.breakers[task.Worker]
 				m.mtx.RUnlock()
 
@@ -292,8 +293,6 @@ func (m *Manager) getRetriableTasks() {
 					continue
 				}
 
-				// Retrieve circuit breaker for this worker (optional).
-				cb, exists := m.breakers[task.Worker]
 				if cbExists && cb != nil {
 					if !cb.Allow() {
 						m.logger.Infof("circuit breaker open for worker %s, skipping Task %s",
@@ -304,13 +303,13 @@ func (m *Manager) getRetriableTasks() {
 
 				submitErr := worker.Submit(task)
 				if submitErr != nil {
-					if exists && cb != nil {
+					if cbExists && cb != nil {
 						cb.RecordFailure()
 					}
 					m.logger.Errorf("retrier: submit failed taskID: %s error: %v",
 						task.ID.String(), submitErr)
 				} else {
-					if exists && cb != nil {
+					if cbExists && cb != nil {
 						cb.RecordSuccess()
 					}
 					m.pTasksMtx.Lock()

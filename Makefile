@@ -2,7 +2,7 @@
 
 .PHONY: test
 test:
-	go test -race ./...
+	go clean -testcache && go test -race ./...
 
 .PHONY: lint
 lint:

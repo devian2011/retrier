@@ -71,19 +71,19 @@ type WorkerConfig struct {
 
 // NewWorkerCfg creates a validated WorkerConfig.
 // Returns an error if min > max, any value is negative, or idleTimeout <= 0.
-func NewWorkerCfg(min, max int32, idleTimeout time.Duration) (*WorkerConfig, error) {
-	if min > max {
-		return nil, errors.New("min must be less than max")
+func NewWorkerCfg(minimum, maximum int32, idleTimeout time.Duration) (*WorkerConfig, error) {
+	if minimum > maximum {
+		return nil, errors.New("minimum must be less than maximum")
 	}
-	if min < 0 || max < 0 {
-		return nil, errors.New("min or max must be greater than 0")
+	if minimum < 0 || maximum < 0 {
+		return nil, errors.New("minimum or maximum must be greater than 0")
 	}
 	if idleTimeout <= 0 {
 		return nil, errors.New("idleTimeout must be greater than 0 seconds")
 	}
 	return &WorkerConfig{
-		minWorkers:  min,
-		maxWorkers:  max,
+		minWorkers:  minimum,
+		maxWorkers:  maximum,
 		idleTimeout: idleTimeout,
 	}, nil
 }
