@@ -172,11 +172,10 @@ func (w *Worker) Submit(task *Task) error {
 
 	// Pool must be in Running state to accept new tasks.
 	w.mu.RLock()
+	defer w.mu.RUnlock()
 	if w.status != WorkerStatusRunning {
-		w.mu.RUnlock()
 		return fmt.Errorf("worker is not running")
 	}
-	w.mu.RUnlock()
 
 	// Try a non‑blocking send to an idle worker.
 	select {
@@ -191,8 +190,6 @@ func (w *Worker) Submit(task *Task) error {
 			startWait.Add(1)
 			go w.runWorker(startWait)
 			startWait.Wait()
-		} else {
-			w.activeWorkers.Add(-1)
 		}
 		w.cfgMtx.RUnlock()
 	}
