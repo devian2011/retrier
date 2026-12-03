@@ -64,9 +64,10 @@ type WorkerState struct {
 
 // WorkerConfig holds the tunable parameters for the worker pool.
 type WorkerConfig struct {
-	minWorkers  int32         // minimum number of workers always kept alive
-	maxWorkers  int32         // maximum number of workers that can be spawned
-	idleTimeout time.Duration // duration after which an idle worker scales down (if above minWorkers)
+	minWorkers       int32         // minimum number of workers always kept alive
+	maxWorkers       int32         // maximum number of workers that can be spawned
+	executionTimeout time.Duration // timeout for each task execution (0 means no timeout)
+	idleTimeout      time.Duration // duration after which an idle worker scales down (if above minWorkers)
 }
 
 // NewWorkerCfg creates a validated WorkerConfig.
@@ -86,6 +87,20 @@ func NewWorkerCfg(minimum, maximum int32, idleTimeout time.Duration) (*WorkerCon
 		maxWorkers:  maximum,
 		idleTimeout: idleTimeout,
 	}, nil
+}
+
+// WithExecutionTimeout sets a timeout for each task execution.
+// When set, the worker function will be cancelled if it exceeds this duration.
+// The timeout applies per-task, not per-worker, so long-running tasks in one worker
+// do not block other tasks in the pool.
+// Returns an error if executionTimeout is zero or negative.
+func (cfg *WorkerConfig) WithExecutionTimeout(executionTimeout time.Duration) (*WorkerConfig, error) {
+	if executionTimeout <= 0 {
+		return nil, errors.New("executionTimeout must be greater than zero")
+	}
+	cfg.executionTimeout = executionTimeout
+
+	return cfg, nil
 }
 
 // Worker manages a dynamic pool of goroutines that process tasks from an input queue.
@@ -355,35 +370,16 @@ func (w *Worker) runWorker(startWait *sync.WaitGroup) {
 				ExecutionTime: 0,
 			}
 
-			ctx := task.Ctx
-			if ctx == nil {
-				ctx = w.ctx
-			}
-
 			timeStart := time.Now()
-
-			// Execute the user function with panic recovery.
-			execRes, execErr := func() (result string, err *ExecutionError) {
-				defer func() {
-					if pErr := recover(); pErr != nil {
-						result = ""
-						err = &ExecutionError{
-							Err:   fmt.Errorf("panic: %v, stack: %s", pErr, string(debug.Stack())),
-							State: CriticalState,
-						}
-					}
-				}()
-				return w.fn(ctx, task.Payload)
-			}()
-
+			result := w.executeTask(task)
 			tr.ExecutionTime = time.Since(timeStart)
 
-			if execErr != nil {
-				tr.Result = []byte(fmt.Sprintf("Result: %s, Error: %v", execRes, execErr.Err))
+			if result.err != nil {
+				tr.Result = []byte(fmt.Sprintf("Result: %s, Error: %v", result.res, result.err))
 				tr.Status = StatusFailure
-				tr.IsCritical = execErr.State == CriticalState
+				tr.IsCritical = result.err.State == CriticalState
 			} else {
-				tr.Result = []byte(execRes)
+				tr.Result = []byte(result.res)
 				tr.Status = StatusSuccess
 				tr.IsCritical = false
 			}
@@ -398,6 +394,66 @@ func (w *Worker) runWorker(startWait *sync.WaitGroup) {
 			}
 
 			w.activeTasks.Add(-1)
+		}
+	}
+}
+
+type fnCallResult struct {
+	res string
+	err *ExecutionError
+}
+
+// executeTask runs the user-defined worker function with panic recovery and optional timeout.
+// If executionTimeout is configured, the function context is cancelled after the timeout expires.
+// Panics in the worker function are recovered and returned as a critical ExecutionError.
+func (w *Worker) executeTask(task *Task) fnCallResult {
+	bCtx := task.Ctx
+	if bCtx == nil {
+		bCtx = w.ctx
+	}
+
+	w.cfgMtx.RLock()
+	timeout := w.cfg.executionTimeout
+	w.cfgMtx.RUnlock()
+
+	var ctx context.Context
+	var cancel context.CancelFunc
+
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(bCtx, timeout)
+	} else {
+		ctx, cancel = context.WithCancel(bCtx)
+	}
+	defer cancel()
+
+	done := make(chan fnCallResult, 1)
+
+	go func() {
+		var r fnCallResult
+		defer func() {
+			if pErr := recover(); pErr != nil {
+				r.res = ""
+				r.err = &ExecutionError{
+					Err:   fmt.Errorf("panic: %v, stack: %s", pErr, string(debug.Stack())),
+					State: CriticalState,
+				}
+			}
+			done <- r
+		}()
+
+		r.res, r.err = w.fn(ctx, task.Payload)
+	}()
+
+	select {
+	case r := <-done:
+		return r
+	case <-ctx.Done():
+		return fnCallResult{
+			res: "",
+			err: &ExecutionError{
+				Err:   fmt.Errorf("task execution timed out: %w", ctx.Err()),
+				State: UsualState,
+			},
 		}
 	}
 }

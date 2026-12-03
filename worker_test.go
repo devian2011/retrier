@@ -585,6 +585,104 @@ func TestWorker_OutChannelAfterRestart(t *testing.T) {
 	w.Stop()
 }
 
+// TestWorker_ExecutionTimeout verifies that tasks exceeding the configured
+// execution timeout are cancelled and returned as a usual (retryable) error.
+func TestWorker_ExecutionTimeout(t *testing.T) {
+	ctx := context.Background()
+	fn := func(_ context.Context, _ []byte) (string, *ExecutionError) {
+		time.Sleep(500 * time.Millisecond)
+		return "should not reach", nil
+	}
+	cfg, _ := NewWorkerCfg(1, 1, time.Second)
+	cfg, err := cfg.WithExecutionTimeout(100 * time.Millisecond)
+	if err != nil {
+		t.Fatalf("WithExecutionTimeout failed: %v", err)
+	}
+	w, _ := NewWorker(ctx, cfg, fn)
+	w.Start()
+	defer w.Stop()
+
+	task := &Task{ID: getID(), Payload: []byte("timeout")}
+	err = w.Submit(task)
+	if err != nil {
+		t.Fatalf("Submit failed: %v", err)
+	}
+
+	select {
+	case res := <-w.GetOutChan():
+		if res.Result.Status != StatusFailure {
+			t.Errorf("expected StatusFailure, got %v", res.Result.Status)
+		}
+		if res.Result.IsCritical {
+			t.Error("timeout error should not be critical")
+		}
+		if len(res.Result.Result) == 0 {
+			t.Error("result should contain error details")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for result")
+	}
+}
+
+// TestWorker_ExecutionTimeoutDoesNotBlockPool verifies that a timed-out task
+// returns quickly and does not block the worker from processing subsequent tasks.
+func TestWorker_ExecutionTimeoutDoesNotBlockPool(t *testing.T) {
+	ctx := context.Background()
+	fn := func(ctx context.Context, payload []byte) (string, *ExecutionError) {
+		if string(payload) == "fast" {
+			return "fast", nil
+		}
+		select {
+		case <-time.After(500 * time.Millisecond):
+			return "done", nil
+		case <-ctx.Done():
+			return "", &ExecutionError{
+				Err:   ctx.Err(),
+				State: UsualState,
+			}
+		}
+	}
+	cfg, _ := NewWorkerCfg(1, 2, time.Second)
+	cfg, err := cfg.WithExecutionTimeout(50 * time.Millisecond)
+	if err != nil {
+		t.Fatalf("WithExecutionTimeout failed: %v", err)
+	}
+	w, _ := NewWorker(ctx, cfg, fn)
+	w.Start()
+	defer w.Stop()
+
+	// Submit a task that will timeout — this occupies the only worker.
+	task1 := &Task{ID: getID(), Payload: []byte("timeout")}
+	if err := w.Submit(task1); err != nil {
+		t.Fatalf("Submit task1 failed: %v", err)
+	}
+
+	// Wait for the timeout result.
+	select {
+	case res := <-w.GetOutChan():
+		if res.Result.Status != StatusFailure {
+			t.Errorf("expected StatusFailure, got %v", res.Result.Status)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timeout waiting for first task result")
+	}
+
+	// Submit a fast task — it should complete without waiting for the first one.
+	task2 := &Task{ID: getID(), Payload: []byte("fast")}
+	if err := w.Submit(task2); err != nil {
+		t.Fatalf("Submit task2 failed: %v", err)
+	}
+
+	select {
+	case res := <-w.GetOutChan():
+		if string(res.Result.Result) != "fast" {
+			t.Errorf("expected 'fast', got %s", res.Result.Result)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timeout waiting for second task result")
+	}
+}
+
 // TestWorker_PanicRecovery ensures that a panic in the user-defined function
 // is recovered and converted into a critical error.
 func TestWorker_PanicRecovery(t *testing.T) {
